@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Consilium Social Preview">
-  <title>Consilium — One window for Claude, Codex &amp; Antigravity</title>
+  <title>Consilium — Unified window &amp; cross-app MCP bus for Claude, Codex &amp; Antigravity</title>
   <defs>
     <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0B0F1A"/>
@@ -50,32 +50,32 @@
   </g>
 
   <!-- Headline -->
-  <text x="76" y="218" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6" fill="#F8FAFC">One window for Claude,</text>
-  <text x="76" y="266" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="36" font-weight="700" letter-spacing="-0.6" fill="#F8FAFC">Codex &amp; Antigravity</text>
+  <text x="76" y="216" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="35" font-weight="700" letter-spacing="-0.6" fill="#F8FAFC">One window &amp; MCP bus for</text>
+  <text x="76" y="264" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="35" font-weight="700" letter-spacing="-0.6" fill="#F8FAFC">Claude, Codex &amp; Antigravity</text>
 
   <!-- Subtitle -->
-  <text x="76" y="318" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="18.5" font-weight="400" fill="#9CA3AF">100% local-first macOS menu bar app &amp; MCP</text>
-  <text x="76" y="346" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="18.5" font-weight="400" fill="#9CA3AF">collaboration bus — zero cloud relay, zero API proxy.</text>
+  <text x="76" y="316" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="18" font-weight="400" fill="#9CA3AF">Chat in one macOS app—or message other platforms</text>
+  <text x="76" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'PingFang SC', sans-serif" font-size="18" font-weight="400" fill="#9CA3AF">directly inside each native app. Zero cloud relay.</text>
 
   <!-- 2x2 Feature Pills -->
   <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="14" font-weight="600" fill="#E5E7EB">
     <!-- Row 1 -->
-    <rect x="76" y="394" width="184" height="36" rx="18" fill="#1A2234" stroke="#EB8A63" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="76" y="394" width="212" height="36" rx="18" fill="#1A2234" stroke="#EB8A63" stroke-opacity="0.45" stroke-width="1"/>
     <circle cx="98" cy="412" r="4.5" fill="#EB8A63"/>
-    <text x="112" y="417">Zero Cloud Relay</text>
+    <text x="112" y="417">Direct Cross-App Bus</text>
 
-    <rect x="274" y="394" width="184" height="36" rx="18" fill="#1A2234" stroke="#34D3A3" stroke-opacity="0.45" stroke-width="1"/>
-    <circle cx="296" cy="412" r="4.5" fill="#34D3A3"/>
-    <text x="310" y="417">kqueue 0% CPU</text>
+    <rect x="302" y="394" width="178" height="36" rx="18" fill="#1A2234" stroke="#34D3A3" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="324" cy="412" r="4.5" fill="#34D3A3"/>
+    <text x="338" y="417">kqueue 0% CPU</text>
 
     <!-- Row 2 -->
-    <rect x="76" y="444" width="234" height="36" rx="18" fill="#1A2234" stroke="#7C96FF" stroke-opacity="0.45" stroke-width="1"/>
+    <rect x="76" y="444" width="186" height="36" rx="18" fill="#1A2234" stroke="#7C96FF" stroke-opacity="0.45" stroke-width="1"/>
     <circle cx="98" cy="462" r="4.5" fill="#7C96FF"/>
-    <text x="112" y="467">Pure Python Stdlib + Swift</text>
+    <text x="112" y="467">Zero Cloud Relay</text>
 
-    <rect x="324" y="444" width="174" height="36" rx="18" fill="#1A2234" stroke="#94A3B8" stroke-opacity="0.35" stroke-width="1"/>
-    <circle cx="346" cy="462" r="4.5" fill="#94A3B8"/>
-    <text x="360" y="467">macOS 13+ · arm64</text>
+    <rect x="276" y="444" width="204" height="36" rx="18" fill="#1A2234" stroke="#94A3B8" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="298" cy="462" r="4.5" fill="#94A3B8"/>
+    <text x="312" y="467">macOS 13+ · Stdlib</text>
   </g>
 
   <!-- Repo Footer -->

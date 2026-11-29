@@ -17,4 +17,4 @@
 - [OpenSpec Bus Spec](../openspec/changes/consilium-v1/specs/bus/spec.md) — Normative bus & installer requirements
 - [OpenSpec Dashboard Spec](../openspec/changes/consilium-v1/specs/dashboard/spec.md) — Normative `/ui`, `/api/state`, `/api/stream` (SSE), and auth requirements
 - [Cross-Agent Reviews](../reviews/README.md) — Design audit packets exchanged with Claude & Codex
-- [Brand / Logo](./brand/preview.png) — Consilium 标志（缺口朝右的环读作 “C”，三段弧沿用看板里三端的颜色，中心圆点表示会诊结论；含浅色/深色标志、单色菜单栏模板 SVG [consilium-mark-template.svg](./brand/consilium-mark-template.svg)、横版组合、macOS App 图标、状态徽章及 GitHub 封面图 [social-preview.png](./brand/social-preview.png) / [social-preview.svg](./brand/social-preview.svg)）
+- [Brand / Logo](./brand/preview.png) — Consilium 标志（缺口朝右的环读作 “C”，三段弧沿用看板里三端的颜色，中心圆点表示会诊结论；含浅色/深色标志、单色菜单栏模板 SVG [consilium-mark-template.svg](./brand/consilium-mark-template.svg)、横版组合、macOS App 图标、状态徽章及 GitHub 中英文封面推广图 [social-preview.png](./brand/social-preview.png) / [social-preview.svg](./brand/social-preview.svg)、[social-preview-zh.png](./brand/social-preview-zh.png) / [social-preview-zh.svg](./brand/social-preview-zh.svg)）
