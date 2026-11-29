@@ -34,7 +34,10 @@
 
 ---
 
-**Consilium** is a **100% local-first macOS app and MCP collaboration bus**. Type one message in its minimalist window, and Consilium routes work to the **native desktop apps already installed on your Mac** (**Claude**, **ChatGPT / Codex**, and **Antigravity**), gathering progress, file outputs, and final answers back into a single conversation.
+**Consilium** is a **100% local-first macOS app and MCP collaboration bus** with two ways to work:
+
+- **Unified Conversation Window**: Type one message in `Consilium.app`, and Consilium routes work to the **native desktop apps already installed on your Mac** (**Claude**, **ChatGPT / Codex**, and **Antigravity**), gathering progress, file outputs, and final answers back into one thread.
+- **Direct Cross-App Mediation Bus**: Even without opening the Consilium chat UI, stay inside **Claude**, **Codex**, or **Antigravity** directly and ask the other platform(s) to respond via the local Consilium MCP bus—delivering their findings back into your current session.
 
 > **No proxy APIs, no credential sharing, zero cloud relay**  
 > Consilium never invokes model APIs directly or wraps CLI binaries: your tasks always run inside the official desktop apps using your own accounts and quotas. Pure Python 3.9+ standard library (`dependencies = []`) and zero external CDN assets.
@@ -48,8 +51,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Unified Chat & Transparent Auto-Routing</strong><br>
-      Mention specific peer(s) directly or pick <em>Auto</em>—Consilium chooses a standby coordinator with remaining quota headroom (skipping exhausted peers) and shows the routing rationale inline.
+      <strong>Unified Window & Cross-App Mediation Bus</strong><br>
+      Use Consilium either from its unified window (mention specific peers or pick <em>Auto</em> to route by standby status, preferences, and quota headroom) or as a direct MCP mediation bus from inside any single desktop app to summon responses from the other platforms.
     </td>
     <td width="50%" valign="top">
       <strong>Zero-CPU Instant Wakeups</strong><br>
@@ -184,6 +187,10 @@ Start a **new session** inside each desktop app so it loads the newly registered
 1. Open **Consilium.app** (the daemon starts and stops automatically with the app).
 2. Opt in to task reminder notifications from **Consilium → 开启任务提醒…** in the menu bar if desired.
 3. Click **叫醒 (Wake)** on any peer card in the lower-left dock to arm its standby session.
+
+### Using as a Direct Cross-App Bus (Inside Each Native App)
+
+You do not need to switch into the Consilium chat window to collaborate across models. As long as the local daemon is running (via `Consilium.app`, `python3 -m consilium.cli serve`, or `launchd`), you can stay inside any **Claude**, **Codex**, or **Antigravity** session and ask another platform to respond directly (for example, *"Ask Codex to review this patch"* or *"Have Claude and Antigravity review the backend and UI changes"*). The current session dispatches through the Consilium MCP bus, wakes the target standby peer (or sends a non-focus-stealing notification if offline), and collects the response back into your active conversation. Peer-initiated tasks (`scope="other"`) stay strictly isolated from Consilium window chats (`scope="consilium"`), so neither pollutes the other's history or steals the other's tasks.
 
 ### Uninstall Completely
 
