@@ -10,7 +10,7 @@ import math
 import os
 import sqlite3
 import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
 
 from consilium.models import (
@@ -37,7 +37,19 @@ from consilium.models import (
     validate_choice,
     validate_peer,
 )
-from consilium.wakeup import query_active_waiters, write_peer_seq
+from consilium.wakeup import active_waiter_labels, query_active_waiters, write_peer_seq
+
+# A session counts as live while it has a waiter blocked or was active this recently.
+SESSION_STALE_SEC = max(60, int(os.environ.get("CONSILIUM_SESSION_STALE_SEC", "3600") or 3600))
+# Pickup responses past this many characters fall back to summaries (fetch one with get_task).
+PICKUP_BUDGET_CHARS = max(4000, int(os.environ.get("CONSILIUM_PICKUP_BUDGET_CHARS", "60000") or 60000))
+# Queued work older than this with nobody live on it needs the user's attention.
+BACKLOG_ATTENTION_SEC = 30 * 60
+SUMMARY_PROMPT_CHARS = 300
+# Route marker: a session-created conversation that named nobody; its creator may still collect it.
+UNROUTED = "@unrouted"
+# Stored when work is explicitly handed back to the app's steward (whoever that is later).
+TO_STEWARD = "@steward"
 
 # Account-level limit windows shown as a peer's remaining quota (per-model windows are detail only).
 HEADLINE_QUOTA_KEYS = {"antigravity": ("gemini-5h", "gemini-weekly")}
@@ -92,6 +104,21 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (mission_id) REFERENCES missions(mission_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    peer_id TEXT NOT NULL,
+    session_label TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (peer_id, session_label)
+);
+
+CREATE TABLE IF NOT EXISTS stewards (
+    peer_id TEXT PRIMARY KEY,
+    session_label TEXT NOT NULL,
+    assigned_at TEXT NOT NULL,
+    assigned_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -309,6 +336,9 @@ class BusStore:
                 "ALTER TABLE tasks ADD COLUMN effort_used TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE tasks ADD COLUMN tier_used TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE tasks ADD COLUMN tier_reason TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tasks ADD COLUMN assigned_session TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE missions ADD COLUMN owner_session TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE missions ADD COLUMN owner_peer TEXT NOT NULL DEFAULT ''",
             )
             for stmt in migrations:
                 try:
@@ -450,11 +480,13 @@ class BusStore:
                     """,
                     (peer,),
                 ).fetchone()
+                routing = self._routing_counts_locked(conn, peer)
                 conn.execute("COMMIT;")
             except BaseException:
                 conn.execute("ROLLBACK;")
                 raise
         scoped = {
+            **routing,
             "ui_seq": int(evt_row["ui_max"] or 0),
             "ui_unacked": int(evt_row["ui_unacked"] or 0),
             "ui_queued": int(task_row["ui_queued"] or 0),
@@ -535,6 +567,7 @@ class BusStore:
             """,
             (peer, session_label, status, ts),
         )
+        self._touch_session_locked(conn, peer, session_label, ts)
 
     def _check_idempotency_locked(
         self,
@@ -842,6 +875,8 @@ class BusStore:
         client_request_id: Optional[str] = None,
         allow_user_coordinator: bool = False,
         user_message: Optional[Dict[str, Any]] = None,
+        owner_session: str = "",
+        tier: str = "",
     ) -> Dict[str, Any]:
         """Create a mission and optionally dispatch initial tasks atomically.
 
@@ -911,6 +946,15 @@ class BusStore:
                     ),
                 )
 
+                owner = str(owner_session or "").strip()[:120]
+                if owner and coordinator in VALID_PEERS:
+                    conn.execute(
+                        "UPDATE missions SET owner_session = ?, owner_peer = ? WHERE mission_id = ?",
+                        (owner, coordinator, mission_id),
+                    )
+                    self._touch_session_locked(conn, coordinator, owner, now)
+                if tier:
+                    conn.execute("UPDATE missions SET tier = ? WHERE mission_id = ?", (str(tier), mission_id))
                 message_id = self._insert_user_message_locked(conn, mission_id, user_message, now) if user_message else None
                 for item in tasks or []:
                     task_obj, event_obj = self._insert_task_locked(
@@ -928,6 +972,7 @@ class BusStore:
                         origin=str(item.get("origin", "")),
                         new_session=bool(item.get("new_session")),
                         user_message_id=message_id,
+                        assigned_session=str(item.get("session_label") or ""),
                     )
                     created_tasks.append(task_obj)
                     created_events.append(event_obj)
@@ -972,6 +1017,7 @@ class BusStore:
         origin: str = "",
         new_session: bool = False,
         user_message_id: Optional[int] = None,
+        assigned_session: str = "",
     ) -> tuple:
         assignee = validate_peer(assignee_peer)
         tier = validate_choice(model_tier, VALID_MODEL_TIERS, "model_tier")
@@ -984,8 +1030,9 @@ class BusStore:
             INSERT INTO tasks (
                 task_id, mission_id, assignee_peer, model_tier, model_hint,
                 parallel_fanout, worktree_branch, prompt, status,
-                dispatched_at_ms, created_at, updated_at, origin, new_session, user_message_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+                dispatched_at_ms, created_at, updated_at, origin, new_session, user_message_id,
+                assigned_session
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -1002,6 +1049,7 @@ class BusStore:
                 origin,
                 1 if new_session else 0,
                 user_message_id,
+                str(assigned_session or "").strip()[:120],
             ),
         )
         task_row = conn.execute(
@@ -1023,6 +1071,7 @@ class BusStore:
                 "prompt_preview": prompt[:200],
                 "dispatched_at_ms": dispatched_ms,
                 "origin": origin,
+                "assigned_session": str(assigned_session or "").strip()[:120],
             },
             created_at=now,
         )
@@ -1042,8 +1091,13 @@ class BusStore:
         origin: str = "",
         user_message: Optional[Dict[str, Any]] = None,
         new_session: bool = False,
+        session_label: str = "",
+        sender_session: str = "",
     ) -> Dict[str, Any]:
-        """Dispatch an additional task on an existing open mission."""
+        """Dispatch an additional task on an existing open mission.
+
+        `session_label` routes the task to one session of the assignee app (e.g. a steward
+        passing a message on); `sender_session` records who sent it."""
         assignee = validate_peer(assignee_peer)
         tier = validate_choice(model_tier, VALID_MODEL_TIERS, "model_tier")
         now = utc_now_iso()
@@ -1058,6 +1112,7 @@ class BusStore:
                 "model_hint": model_hint,
                 "parallel_fanout": int(parallel_fanout),
                 "worktree_branch": worktree_branch,
+                "session_label": session_label or "",
             }
         )
         with self._connect() as conn:
@@ -1084,6 +1139,8 @@ class BusStore:
                 self._touch_peer_locked(
                     conn, mission["coordinator_peer"], status="active", now=now
                 )
+                if sender_session and mission["coordinator_peer"] in VALID_PEERS:
+                    self._touch_session_locked(conn, mission["coordinator_peer"], sender_session, now)
                 msg_id = (
                     self._insert_user_message_locked(conn, mission_id, user_message, now)
                     if user_message
@@ -1104,6 +1161,7 @@ class BusStore:
                     origin=origin,
                     new_session=new_session,
                     user_message_id=msg_id,
+                    assigned_session=session_label,
                 )
                 next_status = (
                     "active" if mission["status"] == "ready_to_report" else mission["status"]
@@ -1288,53 +1346,493 @@ class BusStore:
             return True
         return bool(row["acked_at"])
 
+
+    # ------------------------------------------------------------------
+    # Steward routing: one steward session per app picks up whatever no live
+    # session is responsible for, so work never waits on an archived session.
+    # ------------------------------------------------------------------
+
+    def _touch_session_locked(self, conn: sqlite3.Connection, peer: str, label: str, ts: str) -> None:
+        label = str(label or "").strip()[:120]
+        if not label or peer not in VALID_PEERS:
+            return
+        conn.execute(
+            """
+            INSERT INTO sessions (peer_id, session_label, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(peer_id, session_label) DO UPDATE SET last_seen_at = excluded.last_seen_at
+            """,
+            (peer, label, ts, ts),
+        )
+
+    def _steward_label_locked(self, conn: sqlite3.Connection, peer: str) -> str:
+        row = conn.execute("SELECT session_label FROM stewards WHERE peer_id = ?", (peer,)).fetchone()
+        if row is not None and str(row["session_label"] or "").strip():
+            return str(row["session_label"]).strip()
+        return f"{peer}-standby"
+
+    def _waiting_labels(self, peer: str) -> List[str]:
+        try:
+            return active_waiter_labels(self.rendezvous_dir, peer)
+        except Exception:
+            return []
+
+    def _live_labels_locked(self, conn: sqlite3.Connection, peer: str, now_ts: Optional[float] = None) -> set:
+        now_ts = time.time() if now_ts is None else now_ts
+        live = set(self._waiting_labels(peer))
+        for r in conn.execute("SELECT session_label, last_seen_at FROM sessions WHERE peer_id = ?", (peer,)).fetchall():
+            seen = _parse_iso(r["last_seen_at"])
+            if seen is not None and now_ts - seen.timestamp() <= SESSION_STALE_SEC:
+                live.add(r["session_label"])
+        return live
+
+    def _router_locked(self, conn: sqlite3.Connection, peer: str, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """Everything needed to decide who handles an item for `peer`."""
+        now_ts = time.time() if now_ts is None else now_ts
+        missions: Dict[str, Dict[str, str]] = {}
+        for r in conn.execute("SELECT mission_id, source, owner_session, owner_peer FROM missions").fetchall():
+            missions[r["mission_id"]] = {
+                "source": r["source"],
+                "owner": r["owner_session"] if r["owner_peer"] == peer else "",
+            }
+        return {
+            "peer": peer,
+            "steward": self._steward_label_locked(conn, peer),
+            "live": self._live_labels_locked(conn, peer, now_ts),
+            "missions": missions,
+            "now": now_ts,
+        }
+
+    @staticmethod
+    def _route(router: Dict[str, Any], *, mission_id: str, assigned: str, since_ts: float) -> Tuple[str, str]:
+        """Return (handler, orphaned_from). handler '' = the steward; UNROUTED = left for the
+        session that created the conversation; otherwise the named live session."""
+        mission = router["missions"].get(mission_id) or {"source": "peer", "owner": ""}
+        want = str(assigned or "").strip() or str(mission.get("owner") or "").strip()
+        if want:
+            if want in (router["steward"], TO_STEWARD):
+                return "", ""
+            if want in router["live"]:
+                return want, ""
+            return "", want
+        if mission.get("source") == MISSION_SOURCE_UI:
+            return "", ""
+        if since_ts and router["now"] - since_ts < SESSION_STALE_SEC:
+            return UNROUTED, ""
+        return "", UNROUTED
+
+    @staticmethod
+    def _may_take(handler: str, label: str, is_steward: bool, scope: str) -> bool:
+        if scope == "session":
+            return bool(label) and handler == label
+        if is_steward:
+            return handler in ("", label)
+        return handler in ("", UNROUTED) or (bool(label) and handler == label)
+
+    @staticmethod
+    def _task_since(row: Any) -> float:
+        ms = float(row["dispatched_at_ms"] or 0.0)
+        if ms > 0:
+            return ms / 1000.0
+        dt = _parse_iso(row["created_at"])
+        return dt.timestamp() if dt else 0.0
+
+    def _route_task_row(self, router: Dict[str, Any], row: Any) -> Tuple[str, str]:
+        return self._route(
+            router,
+            mission_id=row["mission_id"],
+            assigned=row["assigned_session"] if row["assignee_peer"] == router["peer"] else "",
+            since_ts=self._task_since(row),
+        )
+
+    def _route_event_row(self, router: Dict[str, Any], row: Any) -> Tuple[str, str]:
+        """Events about a task assigned to this app follow the task; others (receipts to a
+        coordinator) follow the conversation's owner."""
+        assigned = ""
+        if row["t_assignee"] == router["peer"]:
+            assigned = row["t_assigned"] or ""
+        dt = _parse_iso(row["created_at"])
+        return self._route(router, mission_id=row["mission_id"], assigned=assigned,
+                           since_ts=dt.timestamp() if dt else 0.0)
+
+    _EVENT_ROUTE_SQL = (
+        "SELECT e.*, t.assignee_peer AS t_assignee, t.assigned_session AS t_assigned "
+        "FROM events e LEFT JOIN tasks t ON t.task_id = e.task_id "
+    )
+
+    def _routing_counts_locked(self, conn: sqlite3.Connection, peer: str) -> Dict[str, Any]:
+        router = self._router_locked(conn, peer)
+        steward = {"seq": 0, "unacked": 0, "queued": 0}
+        sessions: Dict[str, Dict[str, int]] = {}
+
+        def bucket(handler: str) -> Optional[Dict[str, int]]:
+            if handler == "":
+                return steward
+            if handler == UNROUTED:
+                return None
+            return sessions.setdefault(handler, {"seq": 0, "unacked": 0, "queued": 0})
+
+        for r in conn.execute(self._EVENT_ROUTE_SQL + "WHERE e.to_peer = ? ORDER BY e.event_id DESC LIMIT 2000", (peer,)).fetchall():
+            b = bucket(self._route_event_row(router, r)[0])
+            if b is None:
+                continue
+            b["seq"] = max(b["seq"], int(r["event_id"]))
+            if r["acked_at"] == "":
+                b["unacked"] += 1
+        for r in conn.execute("SELECT * FROM tasks WHERE assignee_peer = ? AND status = 'queued'", (peer,)).fetchall():
+            b = bucket(self._route_task_row(router, r)[0])
+            if b is not None:
+                b["queued"] += 1
+        return {"steward_label": router["steward"], "steward": steward, "sessions": sessions}
+
+    def steward_overview(self, peer_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Per app: steward, its sessions, backlog and the oldest wait."""
+        peers = [validate_peer(peer_id)] if peer_id else list(VALID_PEERS)
+        out: List[Dict[str, Any]] = []
+        now_ts = time.time()
+        with self._connect() as conn:
+            for peer in peers:
+                router = self._router_locked(conn, peer, now_ts)
+                reg = conn.execute("SELECT * FROM stewards WHERE peer_id = ?", (peer,)).fetchone()
+                queued = conn.execute(
+                    "SELECT t.*, m.title AS mission_title FROM tasks t JOIN missions m ON m.mission_id = t.mission_id "
+                    "WHERE t.assignee_peer = ? AND t.status = 'queued' AND m.status NOT IN ('completed','failed','cancelled') "
+                    "ORDER BY t.created_at ASC",
+                    (peer,),
+                ).fetchall()
+                per_label: Dict[str, Dict[str, Any]] = {}
+                orphaned: Dict[str, Dict[str, Any]] = {}
+                oldest = 0.0
+                unrouted = 0
+                for r in queued:
+                    handler, orphan = self._route_task_row(router, r)
+                    since = self._task_since(r)
+                    if since and (not oldest or since < oldest):
+                        oldest = since
+                    if handler == UNROUTED:
+                        unrouted += 1
+                    elif handler:
+                        per_label.setdefault(handler, {"assigned_queued": 0})["assigned_queued"] += 1
+                    if orphan:
+                        g = orphaned.setdefault(r["mission_id"], {
+                            "mission_id": r["mission_id"], "mission_title": r["mission_title"],
+                            "from_session": orphan, "count": 0, "task_ids": [], "oldest_at": r["created_at"]})
+                        g["count"] += 1
+                        if len(g["task_ids"]) < 200:
+                            g["task_ids"].append(r["task_id"])
+                owned: Dict[str, List[str]] = {}
+                for r in conn.execute(
+                    "SELECT mission_id, owner_session FROM missions WHERE owner_peer = ? AND owner_session != '' "
+                    "AND status NOT IN ('completed','failed','cancelled') AND archived = 0", (peer,)).fetchall():
+                    owned.setdefault(r["owner_session"], []).append(r["mission_id"])
+                claimed: Dict[str, int] = {}
+                for r in conn.execute(
+                    "SELECT claimed_by_session AS l, COUNT(*) AS n FROM tasks WHERE assignee_peer = ? "
+                    "AND status IN ('claimed','running') GROUP BY 1", (peer,)).fetchall():
+                    claimed[r["l"] or ""] = int(r["n"])
+                waiting = set(self._waiting_labels(peer))
+                sessions = []
+                for r in conn.execute(
+                    "SELECT session_label, last_seen_at FROM sessions WHERE peer_id = ? ORDER BY last_seen_at DESC LIMIT 30",
+                    (peer,)).fetchall():
+                    label = r["session_label"]
+                    sessions.append({
+                        "session_label": label,
+                        "live": label in router["live"],
+                        "waiting": label in waiting,
+                        "last_seen_at": r["last_seen_at"],
+                        "is_steward": label == router["steward"],
+                        "owned_missions": owned.get(label, []),
+                        "assigned_queued": (per_label.get(label) or {}).get("assigned_queued", 0),
+                        "claimed": claimed.get(label, 0),
+                    })
+                steward_live = router["steward"] in router["live"]
+                oldest_wait = int(now_ts - oldest) if oldest else 0
+                orphan_count = sum(g["count"] for g in orphaned.values())
+                out.append({
+                    "peer_id": peer,
+                    "steward_label": router["steward"],
+                    "steward_registered": reg is not None,
+                    "steward_live": steward_live,
+                    "queued": len(queued),
+                    "unrouted": unrouted,
+                    "orphaned": orphan_count,
+                    "orphaned_groups": list(orphaned.values()),
+                    "oldest_queued_wait_sec": oldest_wait,
+                    "attention": bool(queued) and ((not steward_live) or orphan_count > 0 or oldest_wait > BACKLOG_ATTENTION_SEC),
+                    "sessions": sessions,
+                })
+        return out
+
+    def _task_summary(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        prompt = str(task.get("prompt") or "")
+        keep = ("task_id", "mission_id", "mission_title", "assignee_peer", "status", "attempt_id",
+                "model_tier", "mission_tier", "assigned_session", "orphaned_from", "created_at",
+                "workspace_path", "worktree_branch", "origin")
+        out = {k: task[k] for k in keep if k in task}
+        out["prompt_preview"] = prompt[:SUMMARY_PROMPT_CHARS]
+        out["prompt_chars"] = len(prompt)
+        out["summary_only"] = True
+        return out
+
+    @staticmethod
+    def _trim_event(ev: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(ev.get("payload") or {})
+        for k, v in list(payload.items()):
+            if isinstance(v, str) and len(v) > SUMMARY_PROMPT_CHARS:
+                payload[k] = v[:SUMMARY_PROMPT_CHARS] + "…"
+                payload[k + "_chars"] = len(v)
+        return {**ev, "payload": payload}
+
+    def _enrich_task_locked(self, conn: sqlite3.Connection, task: Dict[str, Any], peer: str) -> Dict[str, Any]:
+        mrow = conn.execute(
+            "SELECT title, workspace_path, coordinator_peer, native_sessions_json, tier, owner_session, owner_peer "
+            "FROM missions WHERE mission_id = ?",
+            (task["mission_id"],),
+        ).fetchone()
+        if mrow is not None:
+            task["mission_title"] = mrow["title"]
+            task["workspace_path"] = mrow["workspace_path"]
+            task["mission_coordinator"] = mrow["coordinator_peer"]
+            task["mission_tier"] = mrow["tier"] or "auto"
+            task["mission_owner_session"] = mrow["owner_session"] if mrow["owner_peer"] == peer else ""
+            try:
+                bindings = json.loads(mrow["native_sessions_json"] or "{}")
+            except ValueError:
+                bindings = {}
+            task["native_session"] = (bindings.get(peer) or {}).get("ref", "")
+        if task.get("user_message_id"):
+            message = conn.execute(
+                "SELECT attachments_json FROM user_messages WHERE message_id = ?",
+                (task["user_message_id"],),
+            ).fetchone()
+            if message is not None:
+                task["attachments"] = json.loads(message["attachments_json"] or "[]")
+        task["conversation"] = self._conversation_context_locked(conn, task["mission_id"], task["task_id"])
+        return task
+
+    def get_task(self, task_id: str) -> Dict[str, Any]:
+        """Read-only: one task in full, with its conversation and attachments."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (str(task_id),)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown task_id: {task_id}")
+            task = self._decode_task(row)
+            return self._enrich_task_locked(conn, task, row["assignee_peer"])
+
+    def assign(
+        self,
+        peer_id: str,
+        *,
+        actor_session: str = "",
+        steward_label: Optional[str] = None,
+        mission_id: Optional[str] = None,
+        owner_session: Optional[str] = None,
+        task_ids: Optional[List[str]] = None,
+        session_label: Optional[str] = None,
+        ring: bool = True,
+        actor: str = "",
+    ) -> Dict[str, Any]:
+        """Hand work over inside one app (`peer_id`). Exactly one of:
+        - steward_label: make that session the app's steward;
+        - mission_id + owner_session: that session owns the conversation for this app ('' = steward);
+        - task_ids + session_label: route those tasks to that session ('' = steward). Claimed,
+          running, blocked or failed tasks are first returned to the queue silently.
+        """
+        peer = validate_peer(peer_id)
+        modes = [steward_label is not None, mission_id is not None, task_ids is not None]
+        if sum(modes) != 1:
+            raise ValueError("pass exactly one of steward_label, mission_id (+owner_session), task_ids (+session_label)")
+        now = utc_now_iso()
+        by = str(actor or actor_session or "").strip()[:120]
+        result: Dict[str, Any] = {"peer_id": peer}
+        if steward_label is not None:
+            label = str(steward_label).strip()[:120]
+            if not label:
+                raise ValueError("steward_label must not be empty")
+            with self._connect() as conn:
+                with self._tx(conn):
+                    conn.execute(
+                        "INSERT INTO stewards (peer_id, session_label, assigned_at, assigned_by) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(peer_id) DO UPDATE SET session_label = excluded.session_label, "
+                        "assigned_at = excluded.assigned_at, assigned_by = excluded.assigned_by",
+                        (peer, label, now, by),
+                    )
+                    self._touch_session_locked(conn, peer, label, now)
+                    if actor_session:
+                        self._touch_session_locked(conn, peer, actor_session, now)
+            result.update({"steward_label": label})
+        elif mission_id is not None:
+            mid = str(mission_id).strip()
+            owner = str(owner_session or "").strip()[:120] or TO_STEWARD
+            with self._connect() as conn:
+                with self._tx(conn):
+                    cur = conn.execute(
+                        "UPDATE missions SET owner_session = ?, owner_peer = ?, updated_at = ? WHERE mission_id = ?",
+                        (owner, peer, now, mid),
+                    )
+                    if cur.rowcount == 0:
+                        raise KeyError(f"Unknown mission_id: {mid}")
+                    if owner != TO_STEWARD:
+                        self._touch_session_locked(conn, peer, owner, now)
+            result.update({"mission_id": mid, "owner_session": owner})
+        else:
+            target = str(session_label or "").strip()[:120] or TO_STEWARD
+            ids = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
+            if not ids:
+                raise ValueError("task_ids must list at least one task")
+            moved: List[str] = []
+            skipped: List[Dict[str, str]] = []
+            for tid in ids:
+                with self._connect() as conn:
+                    row = conn.execute("SELECT task_id, assignee_peer, status FROM tasks WHERE task_id = ?", (tid,)).fetchone()
+                if row is None:
+                    skipped.append({"task_id": tid, "reason": "unknown task"})
+                    continue
+                if row["assignee_peer"] != peer:
+                    skipped.append({"task_id": tid, "reason": f"assigned to {row['assignee_peer']}, not {peer}"})
+                    continue
+                if row["status"] in REQUEUEABLE_TASK_STATUSES:
+                    try:
+                        self.requeue_task(tid, reason=f"handover to {target}", ring=False)
+                    except (KeyError, ValueError) as exc:
+                        skipped.append({"task_id": tid, "reason": str(exc)})
+                        continue
+                elif row["status"] != "queued":
+                    skipped.append({"task_id": tid, "reason": f"status {row['status']}"})
+                    continue
+                with self._connect() as conn:
+                    with self._tx(conn):
+                        trow = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
+                        if trow is None or trow["status"] != "queued":
+                            skipped.append({"task_id": tid, "reason": "changed meanwhile"})
+                            continue
+                        conn.execute(
+                            "UPDATE tasks SET assigned_session = ?, updated_at = ? WHERE task_id = ?",
+                            (target, now, tid),
+                        )
+                        conn.execute(
+                            "UPDATE events SET acked_at = ? WHERE task_id = ? AND to_peer = ? AND acked_at = '' "
+                            "AND kind IN ('task_assigned', 'task_requeued', 'task_routed')",
+                            (now, tid, peer),
+                        )
+                        self._insert_event(
+                            conn,
+                            mission_id=trow["mission_id"],
+                            task_id=tid,
+                            from_peer=peer,
+                            to_peer=peer,
+                            kind="task_routed",
+                            payload={
+                                "task_id": tid,
+                                "assigned_session": target,
+                                "by": by,
+                                "prompt_preview": str(trow["prompt"] or "")[:200],
+                            },
+                            created_at=now,
+                        )
+                        if target != TO_STEWARD:
+                            self._touch_session_locked(conn, peer, target, now)
+                moved.append(tid)
+            result.update({"session_label": target, "assigned": moved, "skipped": skipped})
+        result["post_commit_warnings"] = self._safe_sync_peers_seq([peer], pulse_peers=[peer] if ring else [])
+        return result
+
+    def orphan_signature(self) -> Dict[str, Tuple[str, ...]]:
+        """Per app, the ids of queued tasks currently orphaned to the steward (for the reaper)."""
+        out: Dict[str, Tuple[str, ...]] = {}
+        with self._connect() as conn:
+            for peer in VALID_PEERS:
+                router = self._router_locked(conn, peer)
+                ids = []
+                for r in conn.execute("SELECT * FROM tasks WHERE assignee_peer = ? AND status = 'queued'", (peer,)).fetchall():
+                    if self._route_task_row(router, r)[1]:
+                        ids.append(r["task_id"])
+                out[peer] = tuple(sorted(ids))
+        return out
+
     def pickup_inbox(
         self,
         peer_id: str,
         session_label: str = "",
         claim_tasks: bool = True,
         limit: int = 20,
-        scope: str = "all",
+        scope: str = "",
         mission_id: str = "",
+        task_ids: Optional[List[str]] = None,
+        detail: str = "full",
     ) -> Dict[str, Any]:
         """Atomically fetch/ack unread events, stamp claim latency, and claim queued tasks with attempt_id.
 
-        `scope` keeps work from different places apart: "consilium" only touches
-        conversations the user started in the Consilium window, "other" only those a
-        desktop session created itself, "all" both. `mission_id` narrows the pickup
-        to one conversation. Anything outside the filter is left unread and queued.
+        Routing: nothing routed to another live session of this app is taken. The app's steward
+        (default scope when `session_label` is the steward) takes everything else, including work
+        orphaned by a session that went offline. Other scopes: "consilium" (started in the
+        Consilium window), "other", "all", "session" (only work routed to this exact label).
+        `mission_id` and `task_ids` narrow the pickup; `detail="summary"` returns short task
+        summaries, and a full response is cut to summaries past PICKUP_BUDGET_CHARS.
         """
         peer = validate_peer(peer_id)
-        scope = validate_choice(scope or "all", PICKUP_SCOPES, "scope")
+        label = str(session_label or "").strip()
         only_mission = str(mission_id or "").strip()
+        only_tasks = [str(t).strip() for t in (task_ids or []) if str(t).strip()]
+        detail = validate_choice(str(detail or "full").strip().lower(), ("full", "summary"), "detail")
         now = utc_now_iso()
         now_ms = round(time.time() * 1000.0, 2)
         capped_limit = max(1, int(limit))
-        ui_missions = "(SELECT mission_id FROM missions WHERE source = 'ui')"
-        scope_sql = ""
-        scope_args: List[Any] = []
-        if scope == "consilium":
-            scope_sql += f" AND mission_id IN {ui_missions}"
-        elif scope == "other":
-            scope_sql += f" AND mission_id NOT IN {ui_missions}"
-        if only_mission:
-            scope_sql += " AND mission_id = ?"
-            scope_args.append(only_mission)
 
         with self._connect() as conn:
+            router = self._router_locked(conn, peer)
+            is_steward = bool(label) and label == router["steward"]
+            scope = str(scope or "").strip().lower()
+            if is_steward and scope == "consilium":
+                # The steward serves its whole app, not only the Consilium window: older
+                # standby prompts still pass scope=consilium.
+                scope = "steward"
+            if not scope:
+                if is_steward:
+                    scope = "steward"
+                elif only_mission or only_tasks:
+                    scope = "all"
+                else:
+                    scope = "consilium" if label.lower().endswith("standby") else "all"
+            scope = validate_choice(scope, PICKUP_SCOPES, "scope")
+            if scope == "steward" and not is_steward:
+                raise ValueError(
+                    f"scope=steward is for {peer}'s steward session {router['steward']!r}; "
+                    "use consilium_assign(steward_label=...) to take over"
+                )
+            ui_missions = "(SELECT mission_id FROM missions WHERE source = 'ui')"
+            scope_sql = ""
+            scope_args: List[Any] = []
+            if scope == "consilium":
+                scope_sql += f" AND {{a}}mission_id IN {ui_missions}"
+            elif scope == "other":
+                scope_sql += f" AND {{a}}mission_id NOT IN {ui_missions}"
+            if only_mission:
+                scope_sql += " AND {a}mission_id = ?"
+                scope_args.append(only_mission)
+            if only_tasks:
+                scope_sql += " AND {a}task_id IN (" + ",".join("?" for _ in only_tasks) + ")"
+                scope_args.extend(only_tasks)
+
+            def mine(handler: str) -> bool:
+                return self._may_take(handler, label, is_steward, scope)
+
             with self._tx(conn):
-                event_rows = conn.execute(
-                    """
-                    SELECT * FROM events
-                    WHERE to_peer = ? AND acked_at = ''""" + scope_sql + """
-                    ORDER BY event_id ASC
-                    LIMIT ?
-                    """,
-                    (peer, *scope_args, capped_limit),
-                ).fetchall()
                 decoded_events: List[Dict[str, Any]] = []
-                for erow in event_rows:
+                for erow in conn.execute(
+                    self._EVENT_ROUTE_SQL + "WHERE e.to_peer = ? AND e.acked_at = ''"
+                    + scope_sql.replace("{a}", "e.") + " ORDER BY e.event_id ASC",
+                    (peer, *scope_args),
+                ).fetchall():
+                    if len(decoded_events) >= capped_limit:
+                        break
+                    handler, orphan = self._route_event_row(router, erow)
+                    if not mine(handler):
+                        continue
                     ev = self._decode_event(erow)
+                    for extra in ("t_assignee", "t_assigned"):
+                        ev.pop(extra, None)
                     epayload = dict(ev.get("payload") or {})
                     epayload["peer_acked"] = True
                     epayload["acked_at_ms"] = now_ms
@@ -1347,21 +1845,28 @@ class BusStore:
                     )
                     ev["acked_at"] = now
                     ev["payload"] = epayload
+                    if orphan:
+                        ev["orphaned_from"] = orphan
                     decoded_events.append(ev)
 
                 claimed_tasks: List[Dict[str, Any]] = []
+                skipped_routed = 0
                 if claim_tasks:
-                    queued_rows = conn.execute(
-                        """
-                        SELECT * FROM tasks
-                        WHERE assignee_peer = ? AND status = 'queued'""" + scope_sql + """
-                        ORDER BY created_at ASC, task_id ASC
-                        LIMIT ?
-                        """,
-                        (peer, *scope_args, capped_limit),
-                    ).fetchall()
+                    queued_rows = []
+                    for qrow in conn.execute(
+                        "SELECT * FROM tasks WHERE assignee_peer = ? AND status = 'queued'"
+                        + scope_sql.replace("{a}", "") + " ORDER BY created_at ASC, task_id ASC",
+                        (peer, *scope_args),
+                    ).fetchall():
+                        handler, orphan = self._route_task_row(router, qrow)
+                        if not mine(handler):
+                            skipped_routed += 1
+                            continue
+                        queued_rows.append((qrow, orphan))
+                        if len(queued_rows) >= capped_limit:
+                            break
                     events_by_id = {int(e["event_id"]): e for e in decoded_events}
-                    for qrow in queued_rows:
+                    for qrow, orphan in queued_rows:
                         tid = qrow["task_id"]
                         next_seq = int(qrow["attempt_seq"] or 0) + 1
                         attempt_id = f"A-{next_seq}-{uuid.uuid4().hex[:8].upper()}"
@@ -1393,7 +1898,7 @@ class BusStore:
                             (
                                 attempt_id,
                                 next_seq,
-                                session_label,
+                                label,
                                 now,
                                 now_ms,
                                 claim_lat,
@@ -1407,35 +1912,15 @@ class BusStore:
                             "SELECT * FROM tasks WHERE task_id = ?", (tid,)
                         ).fetchone()
                         if refreshed is not None:
-                            claimed = self._decode_task(refreshed)
-                            mrow = conn.execute(
-                                "SELECT title, workspace_path, coordinator_peer, native_sessions_json, tier FROM missions WHERE mission_id = ?",
-                                (claimed["mission_id"],),
-                            ).fetchone()
-                            if mrow is not None:
-                                claimed["mission_title"] = mrow["title"]
-                                claimed["workspace_path"] = mrow["workspace_path"]
-                                claimed["mission_coordinator"] = mrow["coordinator_peer"]
-                                claimed["mission_tier"] = mrow["tier"] or "auto"
-                                try:
-                                    bindings = json.loads(mrow["native_sessions_json"] or "{}")
-                                except ValueError:
-                                    bindings = {}
-                                claimed["native_session"] = (bindings.get(peer) or {}).get("ref", "")
-                            if claimed.get("user_message_id"):
-                                message = conn.execute(
-                                    "SELECT attachments_json FROM user_messages WHERE message_id = ?",
-                                    (claimed["user_message_id"],),
-                                ).fetchone()
-                                if message is not None:
-                                    claimed["attachments"] = json.loads(message["attachments_json"] or "[]")
-                            claimed["conversation"] = self._conversation_context_locked(conn, claimed["mission_id"], claimed["task_id"])
+                            claimed = self._enrich_task_locked(conn, self._decode_task(refreshed), peer)
+                            if orphan:
+                                claimed["orphaned_from"] = orphan
                             claimed_tasks.append(claimed)
                         # Annotate the triggering assignment/requeue event with claim_latency_ms + attempt_id.
                         src_ev = conn.execute(
                             """
                             SELECT event_id, payload_json FROM events
-                            WHERE task_id = ? AND to_peer = ? AND kind IN ('task_assigned', 'task_requeued')
+                            WHERE task_id = ? AND to_peer = ? AND kind IN ('task_assigned', 'task_requeued', 'task_routed')
                             ORDER BY event_id DESC
                             LIMIT 1
                             """,
@@ -1463,19 +1948,52 @@ class BusStore:
                 self._touch_peer_locked(
                     conn,
                     peer,
-                    session_label=session_label,
+                    session_label=label,
                     status="working" if claimed_tasks else "online",
                     now=now,
                 )
             warnings = self._safe_sync_peers_seq([peer])
 
-        return {
+        truncated = False
+        if detail == "summary":
+            out_tasks = [self._task_summary(t) for t in claimed_tasks]
+            out_events = [self._trim_event(e) for e in decoded_events]
+        else:
+            out_events = decoded_events
+            used = len(json.dumps(out_events, ensure_ascii=False))
+            if used > PICKUP_BUDGET_CHARS:
+                out_events = [self._trim_event(e) for e in decoded_events]
+                used = len(json.dumps(out_events, ensure_ascii=False))
+                truncated = True
+            out_tasks = []
+            for t in claimed_tasks:
+                size = len(json.dumps(t, ensure_ascii=False))
+                if not truncated and used + size <= PICKUP_BUDGET_CHARS:
+                    out_tasks.append(t)
+                    used += size
+                else:
+                    truncated = True
+                    out_tasks.append(self._task_summary(t))
+        out: Dict[str, Any] = {
             "peer_id": peer,
-            "events": decoded_events,
-            "claimed_tasks": claimed_tasks,
+            "session_label": label,
+            "scope": scope,
+            "is_steward": is_steward,
+            "steward_label": router["steward"],
+            "events": out_events,
+            "claimed_tasks": out_tasks,
             "picked_up_at": now,
             "post_commit_warnings": warnings,
         }
+        if skipped_routed:
+            out["left_for_other_sessions"] = skipped_routed
+        if truncated or detail == "summary":
+            out["truncated"] = truncated
+            out["notice"] = (
+                "Some tasks are summaries only (summary_only=true). They are claimed by you; "
+                "call consilium_get_task(task_id) for one task's full prompt and history."
+            )
+        return out
 
     def release_stale_claims(
         self,
@@ -1789,8 +2307,11 @@ class BusStore:
         actor_peer: Optional[str] = None,
         client_request_id: Optional[str] = None,
         caller_scope: Optional[str] = None,
+        ring: bool = True,
     ) -> Dict[str, Any]:
-        """Manually return a claimed/running/failed/blocked task back to queued, archiving previous attempt."""
+        """Manually return a claimed/running/failed/blocked task back to queued, archiving previous attempt.
+
+        `ring=False` updates the queue without pulsing any waiter (bulk returns)."""
         now = utc_now_iso()
         now_ms = round(time.time() * 1000.0, 2)
         scope = (
@@ -1941,7 +2462,7 @@ class BusStore:
                     request_hash=req_hash,
                 )
             warnings = self._safe_sync_peers_seq(
-                [task["assignee_peer"], coord], pulse_peers=[task["assignee_peer"]]
+                [task["assignee_peer"], coord], pulse_peers=[task["assignee_peer"]] if ring else []
             )
             out["post_commit_warnings"] = warnings
         return out
@@ -2054,7 +2575,8 @@ class BusStore:
                     "UPDATE missions SET updated_at = ? WHERE mission_id = ?",
                     (now, task["mission_id"]),
                 )
-                self._touch_peer_locked(conn, peer, status="working", now=now)
+                self._touch_peer_locked(conn, peer, status="working", now=now,
+                                        session_label=task["claimed_by_session"] or "")
                 public_report = False
                 if task["user_message_id"] and progress_note.strip():
                     user_message = conn.execute(
@@ -2199,7 +2721,8 @@ class BusStore:
                         "UPDATE tasks SET tier_used = ?, tier_reason = CASE WHEN ? != '' THEN ? ELSE tier_reason END WHERE task_id = ?",
                         (tier_label, tier_why, tier_why, task_id),
                     )
-                self._touch_peer_locked(conn, peer, status="active", now=now)
+                self._touch_peer_locked(conn, peer, status="active", now=now,
+                                        session_label=task["claimed_by_session"] or "")
                 placeholders = ",".join("?" for _ in TERMINAL_TASK_STATUSES)
                 remaining_row = conn.execute(
                     f"""

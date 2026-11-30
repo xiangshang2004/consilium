@@ -120,7 +120,7 @@ The Consilium window works like the Claude Code desktop app: **the user picks a 
 **Native subagents and public progress**: On messages requesting `/agents`, `parallel_fanout` is the user's requested count inside the receiving app. Use that app's native child-agent tool to work concurrently on independent pieces. Report how many actually started, their assignments, and any runtime limit. If a message requests `/trace`, use `consilium_report_progress` for concise public updates about observed evidence, decisions, progress, and verification results. Summarize results with `consilium_complete_task`. Keep private reasoning out of both.
 
 **Keep sources apart**: the bus carries two kinds of conversations: those the user started in the Consilium window, and missions a desktop session created itself for its own project. They must not mix.
-- A standby session serves the Consilium window only: always call `consilium_pickup_inbox(peer_id=<self>, session_label="<self>-standby", scope="consilium")`. If it returns nothing, re-arm silently and say nothing.
+- The standby session is the app's steward (below). Other sessions never pick up without `mission_id`, `task_ids` or `scope="session"`, so they cannot claim the user's Consilium messages.
 - A session that created its own mission collects results with `consilium_pickup_inbox(peer_id=<self>, mission_id=<that mission>)` or reads `consilium_status(mission_id)`; it never picks up without `mission_id`, so it cannot claim the user's Consilium messages.
 - Missions created by a session do not appear in the Consilium window. Archiving in the window only hides a conversation there; it never touches a session in Claude, Codex or Antigravity.
 
@@ -136,9 +136,17 @@ The Consilium window works like the Claude Code desktop app: **the user picks a 
 
 **Low quota**: hand the task off with `consilium_handoff_task(task_id, peer_id, attempt_id, to_peer, note)`; the note says what is done and why. Account switching is always manual; tell the user which account to switch to when every peer is low.
 
+**Steward (one per app)**: each app has one steward session that keeps Consilium running for it: it hands work over, assigns it and passes messages on, so nothing waits on a session that went away. The default steward label is `<self>-standby`; `consilium_status().stewards` shows the current one, its sessions, the backlog and the oldest wait.
+- The steward picks up with `consilium_pickup_inbox(peer_id=<self>, session_label=<steward label>)` (scope `steward`; an older `scope="consilium"` is treated the same). It gets everything for its app that no live session is responsible for: Consilium-window messages, unowned work, and work left by a session that has been silent for an hour (marked `orphaned_from`). It never gets work routed to another live session.
+- Keep replies small: claim a few with `task_ids=[...]`, or pass `detail="summary"` and read one task in full with `consilium_get_task(task_id)`. A full reply is cut to summaries past about 60,000 characters anyway.
+- Hand over with `consilium_assign`: `task_ids` + `session_label` routes tasks to a working session (`""` = back to the steward; claimed ones are returned silently first); `mission_id` + `owner_session` makes a session own a conversation; `steward_label` moves the steward role. Pass a message to a session with `consilium_dispatch_task(..., session_label=<target>, sender_session=<you>)`.
+- Return tasks to the queue in bulk with `consilium_requeue_task(..., ring=false)` so the doorbell does not ring each time.
+- A session that creates its own mission passes `owner_session=<its own label>`; receipts come back to it and fall to the steward only if it goes silent. A worker session can wait for its own work with `scope="session"`.
+- If it returns nothing, re-arm silently and say nothing.
+
 **Standing by**:
-- Claude Code: run `PYTHONPATH=/Applications/Consilium.app/Contents/Resources/python /usr/bin/python3 -B -m consilium.cli wait --peer claude --session-label claude-standby --scope consilium --timeout 86400` with `run_in_background: true`, end the turn, and when it exits pick up with `scope="consilium"`, route, and re-arm. Never poll.
-- Codex / Antigravity: call `consilium_wait(peer_id=<self>, timeout_sec=300, session_label="<self>-standby", scope="consilium")` in a loop; on `woke: true` pick up with `session_label="<self>-standby", scope="consilium"` and handle; keep each iteration terse.
+- Claude Code: run `PYTHONPATH=/Applications/Consilium.app/Contents/Resources/python /usr/bin/python3 -B -m consilium.cli wait --peer claude --session-label claude-standby --timeout 86400` with `run_in_background: true`, end the turn, and when it exits pick up with `session_label="claude-standby"`, route, and re-arm. Never poll.
+- Codex / Antigravity: call `consilium_wait(peer_id=<self>, timeout_sec=300, session_label="<self>-standby")` in a loop; on `woke: true` pick up with `session_label="<self>-standby"` and handle; keep each iteration terse.
 
 ---
 

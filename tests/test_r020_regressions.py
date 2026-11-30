@@ -75,9 +75,11 @@ class R020RegressionsTests(unittest.TestCase):
                    attempt_id=task["attempt_id"], result_summary="已停")
         self.daemon.ui_send("帮我看个报错", ["claude"])
 
-        # The Consilium standby session only gets the window's work.
+        # The steward (default label claude-standby) leaves a fresh receipt of another session's
+        # mission alone; only after that session stays silent past the stale window does it fall
+        # to the steward (see test_steward_routing).
         standby = self._tool("consilium_pickup_inbox", peer_id="claude", session_label="claude-standby")
-        self.assertEqual(standby["scope"], "consilium")
+        self.assertEqual(standby["scope"], "steward")
         self.assertEqual([t["prompt"] for t in standby["claimed_tasks"]], ["帮我看个报错"])
         self.assertTrue(all(e["mission_id"] != other["mission_id"] for e in standby["events"]))
 
@@ -271,7 +273,7 @@ class R020RegressionsTests(unittest.TestCase):
 
         # The reported bug: this used to return at once with unacked_events=1, over and over.
         quiet = wait("claude-standby")
-        self.assertEqual((quiet["woke"], quiet["source"], quiet["scope"]), (False, "timeout", "consilium"))
+        self.assertEqual((quiet["woke"], quiet["source"], quiet["scope"]), (False, "timeout", "steward"))
         self.assertEqual((quiet["unacked_events"], quiet["queued_tasks"]), (0, 0))
         # The owner of that mission, or an unscoped waiter, still sees it.
         self.assertTrue(wait("nvdla-session", scope="other")["woke"])
@@ -292,11 +294,11 @@ class R020RegressionsTests(unittest.TestCase):
         t.join(timeout=3.0)
         self.assertFalse(t.is_alive())
         self.assertTrue(result["woke"])
-        self.assertEqual((result["scope"], result["queued_tasks"]), ("consilium", 1))
+        self.assertEqual((result["scope"], result["queued_tasks"]), ("steward", 1))
 
         # The MCP tool applies the same default for a standby label.
         tool = self._tool("consilium_wait", peer_id="chatgpt", timeout_sec=0.2, session_label="chatgpt-standby")
-        self.assertEqual(tool["scope"], "consilium")
+        self.assertEqual(tool["scope"], "steward")
 
     def test_header_has_always_visible_keyboard_accessible_rename_button(self) -> None:
         html = render_dashboard_html("0.5.0")

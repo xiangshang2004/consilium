@@ -68,9 +68,10 @@ def _build_parser() -> argparse.ArgumentParser:
     wait_p.add_argument(
         "--scope",
         default="",
-        choices=("", "all", "consilium", "other"),
-        help="Which work wakes this waiter: consilium = started in the Consilium window (default for a "
-        "session label ending in 'standby'), other = missions a session created itself, all = both.",
+        choices=("", "all", "consilium", "other", "steward", "session"),
+        help="Which work wakes this waiter. Default: steward when --session-label is the app's steward "
+        "(everything nobody else live is on), consilium for another label ending in 'standby', else all. "
+        "session = only work routed to this session label.",
     )
     wait_p.add_argument(
         "--pickup",

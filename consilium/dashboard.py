@@ -274,6 +274,7 @@ _VOLATILE_TICK_KEYS = frozenset({
     "reset_in_human",
     "earliest_reset_in_human",
     "updated_at",
+    "oldest_queued_wait_sec",
 })
 
 
@@ -299,10 +300,18 @@ def compute_state_fingerprint(state: Dict[str, Any]) -> str:
         "preferences": _strip_volatile_fields(state.get("preferences") or []),
         "peer_models": state.get("peer_models") or {},
         "peer_efforts": state.get("peer_efforts") or {},
+        "stewards": _strip_volatile_fields(state.get("stewards") or []),
         "latest_event_id": int(state.get("latest_event_id", 0)),
     }
     encoded = json.dumps(relevant, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _safe_stewards(store: BusStore) -> List[Dict[str, Any]]:
+    try:
+        return store.steward_overview()
+    except Exception:
+        return []
 
 
 def build_dashboard_state(
@@ -352,6 +361,7 @@ def build_dashboard_state(
         "preferences": store.list_preferences(),
         "peer_models": store.latest_model_by_peer(),
         "peer_efforts": store.latest_effort_by_peer(),
+        "stewards": _safe_stewards(store),
         "latest_event_id": latest_event_id,
         "server_time": utc_now_iso(),
     }
@@ -1473,6 +1483,17 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
 /* Model and effort get their own full-width line so a long name is never hidden behind the ring or button. */
 .dock-model { grid-column: 1 / -1; padding: 0 6px 4px 39px; margin-top: -3px; font-size: 11.5px; line-height: 1.35; color: var(--text-muted); overflow-wrap: break-word; cursor: pointer; }
 .dock-ring.stale { opacity: 0.5; }
+/* Steward line: who serves this app in Consilium, its backlog and the oldest wait. */
+.dock-steward { grid-column: 1 / -1; padding: 0 6px 4px 39px; margin-top: -3px; font-size: 11.5px; line-height: 1.35; color: var(--text-muted); overflow-wrap: break-word; cursor: pointer; }
+.dock-steward.warn { color: var(--status-danger); }
+.dock-row.attention { background: var(--status-danger-soft); border-radius: 10px; }
+.stw-sec { padding-top: 6px; border-top: 1px solid var(--border); display: grid; gap: 4px; }
+.stw-sec .t { font-size: 12px; color: var(--text-muted); }
+.stw-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.stw-row .l { min-width: 0; overflow-wrap: anywhere; }
+.stw-on { color: var(--status-standby); }
+.stw-off { color: var(--status-danger); }
+.stw-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 
 /* ===== R022 right panel, after Claude Code's side panes: icon buttons in the top bar,
    a resizable panel beside the chat with one tab per kind of content ===== */
@@ -1980,7 +2001,7 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
   };
   const AG_STANDBY_PROMPT = "请作为 Consilium 的 Antigravity 待命端（peer_id=antigravity）：反复调用 consilium_wait(peer_id=\"antigravity\", timeout_sec=300, session_label=\"antigravity-standby\", scope=\"consilium\")；返回 woke=true 时调用 consilium_pickup_inbox(peer_id=\"antigravity\", session_label=\"antigravity-standby\", scope=\"consilium\") 取任务，按 consilium-collab 技能处理并用 consilium_complete_task 回复（带上 model_used、effort_used、tier_used 和 tier_reason；任务的 model_tier 是 auto 时由你按难度自己定档位并真的按它做，不要让使用者选；不要自己查询或汇报余量，余量由 Consilium 从 Cockpit 同步）；超时没消息就继续等。每轮少说话，不要停下来问我。";
   const CODEX_STANDBY_PROMPT = "请作为 Consilium 的 Codex 待命端（peer_id=chatgpt）：反复调用 consilium_wait(peer_id=\"chatgpt\", timeout_sec=300, session_label=\"chatgpt-standby\", scope=\"consilium\")；返回 woke=true 时调用 consilium_pickup_inbox(peer_id=\"chatgpt\", session_label=\"chatgpt-standby\", scope=\"consilium\") 取任务，按 consilium-collab 技能处理并用 consilium_complete_task 回复（带上 model_used、effort_used、tier_used 和 tier_reason；任务的 model_tier 是 auto 时由你按难度自己定档位并真的按它做，不要让使用者选；不要自己查询或汇报余量，余量由 Consilium 从 Cockpit 同步）；超时没消息就继续等。每轮少说话，不要停下来问我。";
-  const STANDBY_PROMPT = "请作为 Consilium 的 Claude 常驻待命端：先读 ~/.claude/skills/consilium-collab/SKILL.md 第 2、3 节；用 run_in_background 运行 `PYTHONPATH=/Applications/Consilium.app/Contents/Resources/python /usr/bin/python3 -B -m consilium.cli wait --peer claude --session-label claude-standby --scope consilium --timeout 86400`，被唤醒后用 consilium_pickup_inbox(peer_id=\"claude\", session_label=\"claude-standby\", scope=\"consilium\") 取任务（只取 Consilium 窗口里发起的，取到空就直接重新挂上）、处理、用 consilium_complete_task 回复（带上 model_used、effort_used、tier_used 和 tier_reason；任务的 model_tier 是 auto 时由你按难度自己定档位并真的按它做，不要让使用者选；不要自己查询或汇报余量，余量由 Consilium 从 Cockpit 同步），然后重新挂上等待。不要轮询，每轮少说话。";
+  const STANDBY_PROMPT = "请作为 Consilium 的 Claude 常驻待命端：先读 ~/.claude/skills/consilium-collab/SKILL.md 第 2、3 节；用 run_in_background 运行 `PYTHONPATH=/Applications/Consilium.app/Contents/Resources/python /usr/bin/python3 -B -m consilium.cli wait --peer claude --session-label claude-standby --scope consilium --timeout 86400`，被唤醒后用 consilium_pickup_inbox(peer_id=\"claude\", session_label=\"claude-standby\", scope=\"consilium\") 取任务（你是 Claude 的管家：没人负责、或负责会话已离线的任务都归你，负责交接、分配和传话；任务多时加 detail=\"summary\"，要全文用 consilium_get_task；取到空就直接重新挂上）、处理、用 consilium_complete_task 回复（带上 model_used、effort_used、tier_used 和 tier_reason；任务的 model_tier 是 auto 时由你按难度自己定档位并真的按它做，不要让使用者选；不要自己查询或汇报余量，余量由 Consilium 从 Cockpit 同步），然后重新挂上等待。不要轮询，每轮少说话。";
   let currentDraftKey = null;
   const messageDrafts = new Map();
   let slashIndex = 0;
@@ -2374,6 +2395,7 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
         (q.account_switch_suspected ? '<div style="padding:5px 8px;border-radius:7px;background:var(--status-stale-soft);color:var(--status-stale);font-size:12px;">账号可能已切换（最近配额样本已超过 30 分钟），配额显示为未知</div>' : "") +
         (q.switch_hint ? '<div style="padding:5px 8px;border-radius:7px;background:var(--status-standby-soft);color:var(--status-standby);font-size:12px;">' + esc(q.switch_hint) + '</div>' : "") +
         (poolHtml ? '<div style="padding-top:4px;border-top:1px solid var(--border);"><div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">只读账号池</div>' + poolHtml + '</div>' : "") +
+        stewardSection(state, pid) +
       '</div>' +
       '<div class="pop-actions">' + actionBtn + '<button type="button" class="btn btn-sm" data-focus-handoff="' + pid + '">指定交接</button></div>';
     pop.classList.remove("hidden");
@@ -2486,6 +2508,8 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
     const efforts = (state && state.peer_efforts) || {};
     const quotas = {};
     ((state && state.quotas) || []).forEach(q => { quotas[q.peer_id] = q; });
+    const stewards = {};
+    ((state && state.stewards) || []).forEach(s => { stewards[s.peer_id] = s; });
     const busyPeers = {};
     ((state && state.missions) || []).forEach(m => (m.tasks || []).forEach(t => {
       if (t.status === "claimed" || t.status === "running") busyPeers[t.assignee_peer] = true;
@@ -2513,16 +2537,73 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
         (known ? " · 余量 " + Math.round(pct) + "%" + (ageTxt ? "（Cockpit " + ageTxt + "的记录）" : "") + (q.earliest_reset_in_human ? "，" + q.earliest_reset_in_human + " 后重置" : "")
                : " · " + quota.detail) +
         (q.switch_hint ? " · " + q.switch_hint : "");
-      return '<div class="dock-row">' +
+      const stw = stewards[pid];
+      const stwTxt = stw ? stewardLine(stw) : "";
+      return '<div class="dock-row' + (stw && stw.attention ? " attention" : "") + '">' +
         '<button type="button" class="dock-main" data-peer-pill="' + pid + '" title="' + esc(tip) + '">' +
           '<span class="dock-ic"><span class="peer-icon ' + pid + '" aria-hidden="true"></span><i class="' + (busy ? "busy" : (standby ? "on" : "")) + '"></i></span>' +
           '<span style="min-width:0;"><span class="dock-name">' + esc(PEER_META[pid].label) + '</span><span class="dock-sub">' + esc(sub) + '</span></span>' +
         '</button>' +
         '<span class="dock-side">' + ring + wake + '</span>' +
         (modelTxt ? '<div class="dock-model" data-peer-pill="' + pid + '" title="' + esc(tip) + '">' + esc(modelTxt) + '</div>' : "") +
+        (stwTxt ? '<div class="dock-steward' + (stw.attention ? " warn" : "") + '" data-peer-pill="' + pid + '" title="管家会话负责这一端的交接、分配和传话；点开可以换管家或转交任务">' + esc(stwTxt) + '</div>' : "") +
       '</div>';
     }).join("");
     el.innerHTML = rows;
+  }
+
+  function waitText(seconds) {
+    const s = Math.max(0, Number(seconds) || 0);
+    if (s < 3600) return Math.max(1, Math.round(s / 60)) + " 分钟";
+    if (s < 86400) return Math.round(s / 3600) + " 小时";
+    return Math.round(s / 86400) + " 天";
+  }
+
+  function stewardLine(stw) {
+    const parts = ["管家 " + stw.steward_label + (stw.steward_live ? "" : "（离线）")];
+    if (stw.queued) parts.push("积压 " + stw.queued);
+    if (stw.queued && stw.oldest_queued_wait_sec) parts.push("最老 " + waitText(stw.oldest_queued_wait_sec));
+    if (stw.orphaned) {
+      const g = (stw.orphaned_groups || [])[0];
+      const from = g && g.from_session !== "@unrouted" ? g.from_session + " 已离线" : "无人负责";
+      parts.push(stw.orphaned + " 条待交接（" + from + "）");
+    }
+    return parts.join(" · ");
+  }
+
+  function stewardSection(state, pid) {
+    const stw = ((state && state.stewards) || []).find(x => x.peer_id === pid);
+    if (!stw) return "";
+    const btn = (label, body, primary) => '<button type="button" class="btn btn-sm' + (primary ? " btn-primary" : "") + '" data-steward-assign="' + esc(JSON.stringify(Object.assign({ peer_id: pid }, body))) + '">' + esc(label) + '</button>';
+    const live = (stw.sessions || []).filter(x => x.live && !x.is_steward);
+    const sessRows = (stw.sessions || []).slice(0, 8).map(x => {
+      const bits = [];
+      if (x.owned_missions && x.owned_missions.length) bits.push("负责 " + x.owned_missions.length + " 个会诊");
+      if (x.assigned_queued) bits.push("排队 " + x.assigned_queued);
+      if (x.claimed) bits.push("处理中 " + x.claimed);
+      bits.push(x.last_seen_at ? waitText((Date.now() - Date.parse(x.last_seen_at)) / 1000) + "前" : "暂无记录");
+      return '<div class="stw-row"><span class="l">' + esc(x.session_label) +
+        (x.is_steward ? ' <span class="pill-badge">管家</span>' : "") +
+        ' <span class="' + (x.live ? "stw-on" : "stw-off") + '">' + (x.live ? (x.waiting ? "等待中" : "在线") : "离线") + '</span>' +
+        '<br><span style="color:var(--text-muted);">' + esc(bits.join(" · ")) + '</span></span>' +
+        (x.is_steward ? "" : btn("设为管家", { steward_label: x.session_label }, false)) + '</div>';
+    }).join("");
+    const groups = (stw.orphaned_groups || []).map(g => {
+      const from = g.from_session === "@unrouted" ? "没人负责" : (g.from_session + " 已离线");
+      const acts = [btn("全部交给管家", { task_ids: g.task_ids, session_label: "" }, true)]
+        .concat(live.slice(0, 2).map(x => btn("转给 " + x.session_label, { task_ids: g.task_ids, session_label: x.session_label }, false)));
+      return '<div class="stw-row" style="display:block;"><div>' + esc(g.mission_title || g.mission_id) + ' · ' + g.count + ' 条</div>' +
+        '<div style="color:var(--text-muted);">最老一条排了 ' + esc(waitText((Date.now() - Date.parse(g.oldest_at)) / 1000)) + '，' + esc(from) + '</div>' +
+        '<div class="stw-acts">' + acts.join("") + '</div></div>';
+    }).join("");
+    return '<div class="stw-sec">' +
+      '<div class="t">管家 · 负责交接、分配和传话</div>' +
+      '<div class="stw-row"><span class="l">' + esc(stw.steward_label) + (stw.steward_registered ? "" : '（默认）') +
+        ' <span class="' + (stw.steward_live ? "stw-on" : "stw-off") + '">' + (stw.steward_live ? "在线" : "离线") + '</span></span>' +
+        '<span style="color:var(--text-muted);">积压 ' + (stw.queued || 0) + (stw.queued ? " · 最老 " + esc(waitText(stw.oldest_queued_wait_sec)) : "") + '</span></div>' +
+      (groups ? '<div class="t" style="margin-top:4px;">待交接</div>' + groups : "") +
+      (sessRows ? '<div class="t" style="margin-top:4px;">会话</div>' + sessRows : "") +
+    '</div>';
   }
 
   function agoText(seconds) {
@@ -3844,6 +3925,30 @@ body { font-size: 14px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
 
     const themeBtn = ev.target.closest("[data-set-theme]");
     if (themeBtn) { applyTheme(themeBtn.getAttribute("data-set-theme")); return; }
+
+    const stwBtn = ev.target.closest("[data-steward-assign]");
+    if (stwBtn) {
+      ev.stopPropagation();
+      let body = {};
+      try { body = JSON.parse(stwBtn.getAttribute("data-steward-assign") || "{}"); } catch (_e) { body = {}; }
+      stwBtn.disabled = true;
+      fetch("/api/assign", {
+        method: "POST", credentials: "same-origin", headers: writeHeaders(), body: JSON.stringify(body)
+      }).then(async r => {
+        if (r.status === 401) {
+          stopStreams(); csrfToken = ""; lastStateVersion = 0; setConn("", "待登录"); showLogin(true);
+          return;
+        }
+        const res = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(res.error || ("HTTP " + r.status));
+        await fetchState();
+        const out = res.result || {};
+        if (body.steward_label) showToast("管家已换成 " + body.steward_label);
+        else showToast("已转交 " + ((out.assigned || []).length) + " 条" + (body.session_label ? "给 " + body.session_label : "给管家") +
+          ((out.skipped || []).length ? "，" + out.skipped.length + " 条没动" : ""));
+      }).catch(err => { stwBtn.disabled = false; showToast(err.message || "操作失败"); });
+      return;
+    }
 
     const archiveBtn = ev.target.closest("[data-archive-mission]");
     if (archiveBtn) {

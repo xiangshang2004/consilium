@@ -160,6 +160,11 @@ def _read_peer_seq_unlocked(resolved_rv: str, peer: str) -> Dict[str, Any]:
             "ui_unacked": int(data.get("ui_unacked", unacked_all)),
             "ui_queued": int(data.get("ui_queued", queued_all)),
             "other_seq": int(data.get("other_seq", seq_all)),
+            # Steward routing (v0.8): who serves this app, and the work routed to it or to a
+            # named session. Missing in older files: waiters then fall back to "all".
+            "steward_label": str(data.get("steward_label") or ""),
+            "steward": data.get("steward") if isinstance(data.get("steward"), dict) else None,
+            "sessions": data.get("sessions") if isinstance(data.get("sessions"), dict) else None,
         }
     except (OSError, ValueError, TypeError):
         return {"seq": 0, "unacked": 0, "queued_tasks": 0, "updated_at": 0.0}
@@ -245,6 +250,10 @@ def write_peer_seq(
             "ui_queued": int((scoped or {}).get("ui_queued", queued_val)),
             "other_seq": int((scoped or {}).get("other_seq", seq_val)),
         }
+        if scoped and "steward" in scoped:
+            state["steward_label"] = str(scoped.get("steward_label") or "")
+            state["steward"] = scoped.get("steward")
+            state["sessions"] = scoped.get("sessions") or {}
         payload = json.dumps(state)
         effective_pulse = bool(pulse) or (
             bool(pulse_if_backlog) and (unacked_val > 0 or queued_val > 0)
@@ -685,14 +694,37 @@ def query_active_waiters(rendezvous_dir: str) -> Dict[str, int]:
     return {p: max(lease_counts[p], int(sock_counts.get(p, 0))) for p in VALID_PEERS}
 
 
-WAIT_SCOPES = ("all", "consilium", "other")
+WAIT_SCOPES = ("all", "consilium", "other", "steward", "session")
+
+
+def _view_of(entry: Any) -> Dict[str, int]:
+    entry = entry if isinstance(entry, dict) else {}
+    return {
+        "seq": int(entry.get("seq", 0) or 0),
+        "unacked": int(entry.get("unacked", 0) or 0),
+        "queued_tasks": int(entry.get("queued", entry.get("queued_tasks", 0)) or 0),
+    }
 
 
 def scoped_seq(cur: Dict[str, Any], scope: str = "all") -> Dict[str, int]:
-    """The (seq, unacked, queued_tasks) a waiter with this scope should react to."""
+    """The (seq, unacked, queued_tasks) a waiter with this scope should react to.
+
+    "steward" = work routed to the app's steward (nobody else live is responsible);
+    "session:<label>" = work routed to that named session. Both fall back to "all" when the
+    signal file predates steward routing, so nobody misses a wake-up.
+    """
     seq_all = int(cur.get("seq", 0))
     unacked_all = int(cur.get("unacked", 0))
     queued_all = int(cur.get("queued_tasks", 0))
+    if scope == "steward":
+        if isinstance(cur.get("steward"), dict):
+            return _view_of(cur["steward"])
+        scope = "all"
+    if scope.startswith("session:"):
+        sessions = cur.get("sessions")
+        if isinstance(sessions, dict):
+            return _view_of(sessions.get(scope[len("session:"):]))
+        scope = "all"
     if scope == "consilium":
         return {
             "seq": int(cur.get("ui_seq", seq_all)),
@@ -708,14 +740,64 @@ def scoped_seq(cur: Dict[str, Any], scope: str = "all") -> Dict[str, int]:
     return {"seq": seq_all, "unacked": unacked_all, "queued_tasks": queued_all}
 
 
-def default_wait_scope(session_label: str, scope: str = "") -> str:
-    """A standby session serves the Consilium window; it must not spin on other projects' events."""
+def default_wait_scope(session_label: str, scope: str = "", steward_label: str = "") -> str:
+    """Pick the view a waiter reacts to.
+
+    The app's steward sees everything nobody else live is responsible for. Another session
+    labelled "...standby" serves the Consilium window. "session" narrows to work routed to
+    this exact session label.
+    """
+    label = str(session_label or "").strip()
     chosen = str(scope or "").strip().lower()
     if chosen:
         if chosen not in WAIT_SCOPES:
             raise ValueError("scope must be one of: " + ", ".join(WAIT_SCOPES))
+        if chosen == "consilium" and label and steward_label and label == steward_label:
+            return "steward"
+        if chosen == "session":
+            if not label:
+                raise ValueError("scope=session needs a session_label")
+            return "session:" + label
         return chosen
-    return "consilium" if str(session_label or "").strip().lower().endswith("standby") else "all"
+    if label and steward_label and label == steward_label:
+        return "steward"
+    return "consilium" if label.lower().endswith("standby") else "all"
+
+
+def active_waiter_labels(rendezvous_dir: str, peer_id: str) -> List[str]:
+    """Session labels of waiters currently blocked for this peer (live flock-held leases only)."""
+    peer = validate_peer(peer_id)
+    wdir = os.path.join(resolve_rendezvous_dir(rendezvous_dir), "waiters", peer)
+    if not os.path.isdir(wdir):
+        return []
+    now = time.time()
+    labels: List[str] = []
+    for name in os.listdir(wdir):
+        if not name.endswith(".lease"):
+            continue
+        path = os.path.join(wdir, name)
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                if float(data.get("expires_at", 0.0) or 0.0) > now:
+                    label = str(data.get("session_label") or "").strip()
+                    if label:
+                        labels.append(label)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return sorted(set(labels))
 
 
 def _seq_has_work(cur: Dict[str, Any], initial_seq: int, scope: str = "all") -> bool:
@@ -894,7 +976,6 @@ def wait_for_doorbell(
     the default for a session labelled "...standby"), "other", or "all".
     """
     peer = validate_peer(peer_id)
-    wait_scope = default_wait_scope(session_label, scope)
     if rendezvous_dir:
         resolved_rv = resolve_rendezvous_dir(rendezvous_dir)
     elif store is not None:
@@ -910,6 +991,10 @@ def wait_for_doorbell(
 
     capped_timeout = max(0.1, float(timeout_sec))
     seq_before = read_peer_seq(resolved_rv, peer)
+    if store is not None and not seq_before.get("steward_label"):
+        seq_before = store.sync_peer_seq(peer, pulse=False)
+        seq_before = read_peer_seq(resolved_rv, peer)
+    wait_scope = default_wait_scope(session_label, scope, str(seq_before.get("steward_label") or ""))
     if (
         seq_before["unacked"] == 0
         and seq_before["queued_tasks"] == 0
@@ -918,7 +1003,8 @@ def wait_for_doorbell(
         db_unacked = store.count_unacked_events(peer)
         db_queued = store.count_queued_tasks(peer)
         if db_unacked > 0 or db_queued > 0:
-            seq_before = store.sync_peer_seq(peer, pulse=False)
+            store.sync_peer_seq(peer, pulse=False)
+            seq_before = read_peer_seq(resolved_rv, peer)
 
     view_before = scoped_seq(seq_before, wait_scope)
     if view_before["unacked"] > 0 or view_before["queued_tasks"] > 0:

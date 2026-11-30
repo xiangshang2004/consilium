@@ -2,6 +2,18 @@
 
 每个版本对应一个 GitHub Release。0.7 系列从 `0.7.1` 开始，后续小更新递增第三段。
 
+## [0.8.0] - 2026-11-30
+
+### 每个 App 一个管家会话
+
+- 每一端登记一个管家会话（默认 `<端>-standby`），负责这一端的交接、分配和传话。新工具 `consilium_assign` 用来换管家、改会诊负责会话、把任务派给或转交给具体会话；`consilium_dispatch_task` 和建会诊时的任务可以指定 `session_label` 传话。
+- 总线记录每个会话的最近活动。派给某会话或由某会话负责的工作，在该会话离线超过 1 小时后自动归管家（标 `orphaned_from`），并叫醒管家一次；领件不会拿走派给其他在线会话的任务。修复 11-23 起 29 条任务在原负责会话归档后无人知晓地排队的问题。
+- `consilium_pickup_inbox` 支持 `task_ids` 只领指定几条、`detail="summary"` 只回摘要；整包超过约 6 万字符时其余任务自动降为摘要，新工具 `consilium_get_task` 单条取全文。
+- `consilium_requeue_task` 新增 `ring`，批量退回时可以不响门铃。
+- `consilium_create_mission` 新增 `owner_session`、`tier`；`consilium_status` 新增各端管家、会话名单、积压和最老等待；`consilium.cli wait` 新增 `--scope steward|session`。
+- 窗口左下角每一端显示管家、积压条数和最老等待时间，管家离线或有待交接任务时标红；点开可以换管家、整批交给管家或转给其他在线会话。
+- 数据库新增 `sessions`、`stewards` 两张表和 `tasks.assigned_session`、`missions.owner_session`、`missions.owner_peer` 三列，启动时自动迁移。
+
 ## [0.7.4] - 2026-11-22
 
 ### 安全与稳定性修复

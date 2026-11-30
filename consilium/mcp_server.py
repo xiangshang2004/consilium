@@ -384,6 +384,12 @@ CLIENT_REQUEST_ID_SCHEMA = {
 }
 
 
+SESSION_TARGET_SCHEMA: Dict[str, Any] = {
+    "type": "string",
+    "maxLength": 120,
+    "description": "Route to this session of the assignee app (its session_label). Omit to leave it to that app's steward. If the session goes offline the task falls back to the steward.",
+}
+
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "consilium_status",
@@ -422,9 +428,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                             "model_hint": {"type": "string"},
                             "parallel_fanout": {"type": "integer", "minimum": 1, "default": 1},
                             "worktree_branch": {"type": "string"},
+                            "session_label": SESSION_TARGET_SCHEMA,
                         },
                     },
                 },
+                "owner_session": {"type": "string", "maxLength": 120, "description": "Your own session_label. Receipts for this conversation then come back to you; if you go offline they go to your app's steward instead of waiting."},
+                "tier": {"type": "string", "enum": ["auto", "fast", "balanced", "deep"], "description": "Conversation tier shown in the window; auto lets each handler choose."},
             },
         },
     },
@@ -442,6 +451,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "model_hint": {"type": "string"},
                 "parallel_fanout": {"type": "integer", "minimum": 1, "default": 1},
                 "worktree_branch": {"type": "string"},
+                "session_label": SESSION_TARGET_SCHEMA,
+                "sender_session": {"type": "string", "maxLength": 120, "description": "Your own session_label (recorded as the sender)."},
                 "open_deeplink": {"type": "boolean", "default": False},
                 "client_request_id": CLIENT_REQUEST_ID_SCHEMA,
             },
@@ -451,10 +462,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "consilium_pickup_inbox",
         "description": (
             "Atomically acknowledge unread events and claim queued tasks assigned to peer_id. "
-            "Keep work from different places apart: a standby session passes scope='consilium' "
-            "(only conversations the user started in the Consilium window); a session collecting "
-            "results for a mission it created passes mission_id. Anything outside the filter stays "
-            "unread for the session it belongs to."
+            "Never takes work routed to another live session of your app. Your app's steward "
+            "(session_label = steward, see consilium_status.stewards) gets everything else, including "
+            "work left by sessions that went offline. Use task_ids to claim only some tasks and "
+            "detail='summary' to keep the reply short; fetch one full task with consilium_get_task."
         ),
         "inputSchema": {
             "type": "object",
@@ -465,9 +476,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "scope": {
                     "type": "string",
                     "enum": list(PICKUP_SCOPES),
-                    "description": "consilium = started in the Consilium window; other = created by a desktop session; all = both. Defaults to consilium when session_label ends with 'standby', otherwise all.",
+                    "description": "steward = everything for your app nobody else live is on (default for the steward); session = only work routed to your session_label; consilium = started in the Consilium window; other = created by a desktop session; all = both. Default: steward for the steward, consilium for other '...standby' labels, otherwise all.",
                 },
                 "mission_id": {"type": "string", "description": "Only this conversation's events and tasks."},
+                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these tasks (and their events)."},
+                "detail": {"type": "string", "enum": ["full", "summary"], "default": "full", "description": "summary = task ids, titles and a 300-character prompt preview only. A full reply is cut to summaries past about 60,000 characters."},
                 "claim_tasks": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
             },
@@ -526,7 +539,40 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "task_id": {"type": "string"},
                 "peer_id": {"type": "string", "enum": list(VALID_PEERS)},
                 "reason": {"type": "string"},
+                "ring": {"type": "boolean", "default": True, "description": "false = return it to the queue without ringing the doorbell (use for bulk returns)."},
                 "client_request_id": CLIENT_REQUEST_ID_SCHEMA,
+            },
+        },
+    },
+    {
+        "name": "consilium_get_task",
+        "description": "Read one task in full (prompt, attempt history, conversation, attachments). Read-only; use it after a summary pickup.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {"task_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "consilium_assign",
+        "description": (
+            "Steward hand-over inside your app (peer_id). Pass exactly one of: steward_label (make that "
+            "session your app's steward); mission_id + owner_session (that session owns the conversation; "
+            "'' = back to the steward); task_ids + session_label (route those tasks to that session; '' = "
+            "back to the steward; claimed or running ones are first returned to the queue silently)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["peer_id"],
+            "properties": {
+                "peer_id": {"type": "string", "enum": list(VALID_PEERS)},
+                "actor_session": {"type": "string", "maxLength": 120, "description": "Your own session_label."},
+                "steward_label": {"type": "string", "maxLength": 120},
+                "mission_id": {"type": "string"},
+                "owner_session": {"type": "string", "maxLength": 120},
+                "task_ids": {"type": "array", "items": {"type": "string"}},
+                "session_label": {"type": "string", "maxLength": 120},
+                "ring": {"type": "boolean", "default": True},
             },
         },
     },
@@ -628,7 +674,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "peer_id": {"type": "string", "enum": list(VALID_PEERS)},
                 "timeout_sec": {"type": "number", "minimum": 0.1, "maximum": 300, "default": 45},
                 "session_label": {"type": "string"},
-                "scope": {"type": "string", "enum": ["all", "consilium", "other"], "description": "Which work wakes you. A standby session passes consilium (the default when session_label ends with 'standby') so other projects' events do not wake it."},
+                "scope": {"type": "string", "enum": ["all", "consilium", "other", "steward", "session"], "description": "Which work wakes you. The steward is woken by everything nobody else live is on (its default); session = only work routed to your session_label; another '...standby' label defaults to consilium."},
                 "auto_pickup": {"type": "boolean", "default": False, "description": "Deprecated and ignored; wait is always read-only."},
             },
         },
@@ -806,8 +852,32 @@ class ConsiliumMCPDispatcher:
                 "peers": self.store.list_peers(),
                 "active_waiters": query_active_waiters(self.rendezvous_dir),
                 "quotas": self.store.list_quota_windows()["peers"],
+                "stewards": self.store.steward_overview(),
                 **snapshot,
             }
+
+        if name == "consilium_get_task":
+            return {"task": self.store.get_task(str(args["task_id"]))}
+
+        if name == "consilium_assign":
+            peer = str(args.get("peer_id") or self.default_peer)
+            raw_ids = args.get("task_ids")
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            res = self.store.assign(
+                peer,
+                actor_session=str(args.get("actor_session") or ""),
+                steward_label=(str(args["steward_label"]) if args.get("steward_label") is not None else None),
+                mission_id=(str(args["mission_id"]) if args.get("mission_id") is not None else None),
+                owner_session=str(args.get("owner_session") or ""),
+                task_ids=([str(t) for t in raw_ids] if raw_ids is not None else None),
+                session_label=str(args.get("session_label") or ""),
+                ring=_parse_bool(args, "ring", True),
+            )
+            pub_warn = self._emit_mutation("assign")
+            if pub_warn:
+                res.setdefault("post_commit_warnings", []).append(pub_warn)
+            return res
 
         if name == "consilium_create_mission":
             open_deeplink = _parse_bool(args, "open_deeplink", False)
@@ -821,6 +891,8 @@ class ConsiliumMCPDispatcher:
                 max_rounds=int(args.get("max_rounds", 3)),
                 tasks=args.get("tasks") or [],
                 client_request_id=str(client_req_id) if client_req_id is not None else None,
+                owner_session=str(args.get("owner_session") or ""),
+                tier=str(args.get("tier") or ""),
             )
             if created.get("idempotent_replay"):
                 replay_delivery = _replay_delivery_payload(created, multi=True)
@@ -903,6 +975,8 @@ class ConsiliumMCPDispatcher:
                 worktree_branch=str(args.get("worktree_branch", "")),
                 client_request_id=str(client_req_id) if client_req_id is not None else None,
                 caller_scope=(f"peer:{self.default_peer}" if self.default_peer else None),
+                session_label=str(args.get("session_label") or ""),
+                sender_session=str(args.get("sender_session") or ""),
             )
             if dispatched.get("idempotent_replay"):
                 replay_delivery = _replay_delivery_payload(dispatched)
@@ -968,20 +1042,21 @@ class ConsiliumMCPDispatcher:
                 pass
             label = str(args.get("session_label", ""))
             only_mission = str(args.get("mission_id") or "").strip()
-            scope = str(args.get("scope") or "").strip().lower()
-            if not scope:
-                # A standby session serves the Consilium window; it must not swallow
-                # receipts that belong to a session working on its own mission.
-                scope = "consilium" if (label.strip().lower().endswith("standby") and not only_mission) else "all"
+            raw_ids = args.get("task_ids") or []
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            # Default scope is decided by the store: the app's steward serves everything nobody
+            # else live is on; another "...standby" serves the Consilium window; others "all".
             picked = self.store.pickup_inbox(
                 peer_id=peer,
                 session_label=label,
                 claim_tasks=claim_tasks,
                 limit=int(args.get("limit", 20)),
-                scope=scope,
+                scope=str(args.get("scope") or "").strip().lower(),
                 mission_id=only_mission,
+                task_ids=[str(t) for t in raw_ids],
+                detail=str(args.get("detail") or "full"),
             )
-            picked["scope"] = scope
             pub_warn = self._emit_mutation("pickup_inbox")
             if pub_warn:
                 picked.setdefault("post_commit_warnings", []).append(pub_warn)
@@ -1101,10 +1176,16 @@ class ConsiliumMCPDispatcher:
                 reason=str(args.get("reason") or "coordinator_requeue"),
                 actor_peer=str(args["peer_id"]),
                 client_request_id=str(client_req_id) if client_req_id is not None else None,
+                ring=_parse_bool(args, "ring", True),
             )
             rec_warnings = []
             if res.get("idempotent_replay"):
                 delivery = _replay_delivery_payload(res)
+            elif not _parse_bool(args, "ring", True):
+                delivery = {"rang": False, "reason": "ring=false"}
+                pub_warn = self._emit_mutation("requeue_task")
+                if pub_warn:
+                    delivery["warnings"] = [pub_warn]
             else:
                 eid = int(res["event"]["event_id"])
                 ring_ms = time.time() * 1000.0
@@ -1905,7 +1986,29 @@ class ConsiliumDaemon:
             running_timeout_sec=self.running_timeout_sec,
         )
         self._handle_reaper_released(released)
+        self.check_orphans()
         return released
+
+    def check_orphans(self) -> List[str]:
+        """Wake an app's steward once when work newly falls to it because a session went away."""
+        store = self.dispatcher.store
+        try:
+            current = store.orphan_signature()
+        except Exception:
+            return []
+        previous = getattr(self, "_orphan_seen", {})
+        woken: List[str] = []
+        for peer, ids in current.items():
+            if set(ids) - set(previous.get(peer, ())):
+                try:
+                    store.sync_peer_seq(peer, pulse=True)
+                    woken.append(peer)
+                except Exception:
+                    pass
+        self._orphan_seen = current
+        if woken:
+            self.publish_state_update("orphans")
+        return woken
 
     def _reaper_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2532,6 +2635,38 @@ class ConsiliumDaemon:
                         err_status = 507 if exc.errno == errno.ENOSPC else 500
                         err_msg = "本机存储空间不足" if err_status == 507 else "图片保存失败"
                         self._send_json(err_status, {"error": err_msg})
+                    return
+
+                if route == "/api/assign":
+                    ok_sec, auth_mode, session_rec, _ver = self._check_security(allow_cookie=True)
+                    if not ok_sec or auth_mode is None:
+                        return
+                    if not self._check_cookie_write_csrf(auth_mode, session_rec):
+                        return
+                    ok, payload = self._read_json_body()
+                    if not ok:
+                        return
+                    if not isinstance(payload, dict):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
+                    raw_ids = payload.get("task_ids")
+                    try:
+                        res = daemon.dispatcher.store.assign(
+                            str(payload.get("peer_id") or ""),
+                            actor=USER_PEER,
+                            steward_label=(str(payload["steward_label"]) if payload.get("steward_label") is not None else None),
+                            mission_id=(str(payload["mission_id"]) if payload.get("mission_id") is not None else None),
+                            owner_session=str(payload.get("owner_session") or ""),
+                            task_ids=([str(t) for t in raw_ids] if isinstance(raw_ids, list) else None),
+                            session_label=str(payload.get("session_label") or ""),
+                            ring=True,
+                        )
+                        daemon.publish_state_update("assign")
+                        self._send_json(200, {"committed": True, "result": res})
+                    except KeyError as exc:
+                        self._send_json(404, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
                     return
 
                 if route == "/api/conversations" or (
