@@ -96,6 +96,14 @@ class StewardRoutingTests(unittest.TestCase):
         self.assertTrue(all(t["orphaned_from"] == "icml-review" for t in got["claimed_tasks"]))
         self.assertTrue(all(t["summary_only"] and t["prompt_chars"] > 5000 for t in got["claimed_tasks"]))
 
+    def test_ten_minutes_of_silence_hands_work_to_the_steward(self) -> None:
+        self._icml_mission(n=1)
+        self._age_session("icml-review", hours=5 / 60)
+        self.assertEqual(self._tool("consilium_pickup_inbox", peer_id="claude", session_label="claude-standby")["claimed_tasks"], [])
+        self._age_session("icml-review", hours=11 / 60)
+        got = self._tool("consilium_pickup_inbox", peer_id="claude", session_label="claude-standby")
+        self.assertEqual(len(got["claimed_tasks"]), 1)
+
     def test_unrouted_peer_work_falls_to_the_steward_after_the_stale_window(self) -> None:
         created = self._tool("consilium_create_mission", title="无人负责", goal="x", coordinator_peer="claude",
                              tasks=[{"assignee_peer": "claude", "prompt": "做点事"}])

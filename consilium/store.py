@@ -40,7 +40,7 @@ from consilium.models import (
 from consilium.wakeup import active_waiter_labels, query_active_waiters, write_peer_seq
 
 # A session counts as live while it has a waiter blocked or was active this recently.
-SESSION_STALE_SEC = max(60, int(os.environ.get("CONSILIUM_SESSION_STALE_SEC", "3600") or 3600))
+SESSION_STALE_SEC = max(60, int(os.environ.get("CONSILIUM_SESSION_STALE_SEC", "600") or 600))
 # Pickup responses past this many characters fall back to summaries (fetch one with get_task).
 PICKUP_BUDGET_CHARS = max(4000, int(os.environ.get("CONSILIUM_PICKUP_BUDGET_CHARS", "60000") or 60000))
 # Queued work older than this with nobody live on it needs the user's attention.

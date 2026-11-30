@@ -12,7 +12,7 @@ handler 不在线时视为空，归管家，并标为“孤儿”（`orphaned_fr
 
 ## 在线判定
 
-会话在线 = 有挂着的等待（`waiters/<peer>/*.lease` 里的 `session_label`），或 `sessions.last_seen_at` 在 `CONSILIUM_SESSION_STALE_SEC`（默认 3600 秒）之内。领件、等待、上报进度、回执、建会诊、派任务，凡带 `session_label` 的调用都刷新 `last_seen_at`。
+会话在线 = 有挂着的等待（`waiters/<peer>/*.lease` 里的 `session_label`），或 `sessions.last_seen_at` 在 `CONSILIUM_SESSION_STALE_SEC`（默认 600 秒，即 10 分钟）之内。领件、等待、上报进度、回执、建会诊、派任务，凡带 `session_label` 的调用都刷新 `last_seen_at`。
 
 ## 管家
 

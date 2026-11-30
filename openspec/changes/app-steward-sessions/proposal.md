@@ -10,7 +10,7 @@
 
 - 每个 app 登记一个**管家会话**（`session_label`）。没登记时沿用 `<peer>-standby`。
 - 任务可以派给**具体会话**（`assigned_session`）；会诊可以登记**负责会话**（`owner_session`），之后派给该 app 的任务默认归它。
-- 总线记录每个会话的最近活动。负责会话离线超过时限（默认 60 分钟，且没有挂着的等待）后，它名下排队的任务和回执自动归管家，并叫醒管家。
+- 总线记录每个会话的最近活动。负责会话离线超过时限（默认 10 分钟，且没有挂着的等待）后，它名下排队的任务和回执自动归管家，并叫醒管家。
 - 领件（`consilium_pickup_inbox`）不会拿走派给其他在线会话的任务；支持 `task_ids` 只领指定几条；支持 `detail=summary` 只回摘要；整包超过上限时自动降为摘要，全文用新工具 `consilium_get_task` 单条取。
 - 新工具 `consilium_assign`：换管家、改会诊负责会话、把任务分配或转交给某个会话（已认领的先静默退回）。`consilium_dispatch_task` 和建会诊时的任务可直接指定会话，用来传话。
 - `consilium_requeue_task` 加 `ring`，默认 `true`；传 `false` 时不响门铃。
