@@ -453,6 +453,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "worktree_branch": {"type": "string"},
                 "session_label": SESSION_TARGET_SCHEMA,
                 "sender_session": {"type": "string", "maxLength": 120, "description": "Your own session_label (recorded as the sender)."},
+                "sender_peer": {"type": "string", "enum": list(VALID_PEERS), "description": "Your own app, when you are not the mission's coordinator (inferred from sender_session if omitted)."},
                 "open_deeplink": {"type": "boolean", "default": False},
                 "client_request_id": CLIENT_REQUEST_ID_SCHEMA,
             },
@@ -977,6 +978,7 @@ class ConsiliumMCPDispatcher:
                 caller_scope=(f"peer:{self.default_peer}" if self.default_peer else None),
                 session_label=str(args.get("session_label") or ""),
                 sender_session=str(args.get("sender_session") or ""),
+                sender_peer=str(args.get("sender_peer") or self.default_peer or ""),
             )
             if dispatched.get("idempotent_replay"):
                 replay_delivery = _replay_delivery_payload(dispatched)

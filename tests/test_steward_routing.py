@@ -200,6 +200,36 @@ class StewardRoutingTests(unittest.TestCase):
         self.assertEqual([x["prompt"] for x in got["claimed_tasks"]], ["请转告：数据已更新"])
         self.assertEqual(got["claimed_tasks"][0]["orphaned_from"], "codex-icml")
 
+    def _labels(self, peer: str) -> set:
+        conn = sqlite3.connect(self.store.db_path)
+        try:
+            return {r[0] for r in conn.execute("SELECT session_label FROM sessions WHERE peer_id = ?", (peer,))}
+        finally:
+            conn.close()
+
+    def test_a_reply_from_another_app_is_not_filed_under_the_coordinator(self) -> None:
+        # 12-02: Antigravity's receipts on a Claude-coordinated mission put "antigravity-standby"
+        # in Claude's session list, where "设为管家" would have made it Claude's steward.
+        mid = self._icml_mission(n=0)["mission"]["mission_id"]
+        self._tool("consilium_dispatch_task", mission_id=mid, assignee_peer="claude",
+                   prompt="回执：已部署", sender_session="antigravity-standby")
+        self.assertNotIn("antigravity-standby", self._labels("claude"))
+        self.assertIn("antigravity-standby", self._labels("antigravity"))
+
+        self._tool("consilium_dispatch_task", mission_id=mid, assignee_peer="claude",
+                   prompt="回执：复核完", sender_session="gemini-itc", sender_peer="antigravity")
+        self.assertIn("gemini-itc", self._labels("antigravity"))
+        # Known label, no peer given: stays with the app that already has it.
+        self._tool("consilium_dispatch_task", mission_id=mid, assignee_peer="claude",
+                   prompt="回执：再补一句", sender_session="gemini-itc")
+        self.assertNotIn("gemini-itc", self._labels("claude"))
+
+    def test_the_coordinators_own_new_session_is_still_recorded(self) -> None:
+        mid = self._icml_mission(n=0)["mission"]["mission_id"]
+        self._tool("consilium_dispatch_task", mission_id=mid, assignee_peer="chatgpt",
+                   prompt="请复核", sender_session="claude-icml-lead")
+        self.assertIn("claude-icml-lead", self._labels("claude"))
+
     def test_reaper_wakes_the_steward_once_for_new_orphans(self) -> None:
         self._icml_mission(n=2)
         self.assertEqual(self.daemon.check_orphans(), [])

@@ -1093,12 +1093,15 @@ class BusStore:
         new_session: bool = False,
         session_label: str = "",
         sender_session: str = "",
+        sender_peer: str = "",
     ) -> Dict[str, Any]:
         """Dispatch an additional task on an existing open mission.
 
         `session_label` routes the task to one session of the assignee app (e.g. a steward
-        passing a message on); `sender_session` records who sent it."""
+        passing a message on); `sender_session` records who sent it, under `sender_peer`
+        (inferred from the label when omitted; the sender is not always the coordinator)."""
         assignee = validate_peer(assignee_peer)
+        sender_peer = validate_peer(sender_peer) if str(sender_peer or "").strip() else ""
         tier = validate_choice(model_tier, VALID_MODEL_TIERS, "model_tier")
         now = utc_now_iso()
         now_ms = round(time.time() * 1000.0, 2)
@@ -1139,8 +1142,12 @@ class BusStore:
                 self._touch_peer_locked(
                     conn, mission["coordinator_peer"], status="active", now=now
                 )
-                if sender_session and mission["coordinator_peer"] in VALID_PEERS:
-                    self._touch_session_locked(conn, mission["coordinator_peer"], sender_session, now)
+                if sender_session:
+                    owner_peer = self._sender_peer_locked(
+                        conn, sender_session, sender_peer, mission["coordinator_peer"]
+                    )
+                    if owner_peer:
+                        self._touch_session_locked(conn, owner_peer, sender_session, now)
                 msg_id = (
                     self._insert_user_message_locked(conn, mission_id, user_message, now)
                     if user_message
@@ -1364,6 +1371,37 @@ class BusStore:
             """,
             (peer, label, ts, ts),
         )
+
+    def _sender_peer_locked(
+        self, conn: sqlite3.Connection, label: str, explicit: str, coordinator: str
+    ) -> str:
+        """Which app a sending session belongs to.
+
+        Explicit peer first; then a steward label or `<peer>-standby`; then the one app that
+        already knows the label; the coordinator only when no other app claims it. Recording
+        another app's session under the coordinator made it look like the coordinator's own
+        session (and offerable as its steward)."""
+        if explicit in VALID_PEERS:
+            return explicit
+        label = str(label or "").strip()
+        for peer in VALID_PEERS:
+            if label == f"{peer}-standby":
+                return peer
+        stewards = [
+            r["peer_id"]
+            for r in conn.execute("SELECT peer_id FROM stewards WHERE session_label = ?", (label,)).fetchall()
+        ]
+        if len(stewards) == 1:
+            return str(stewards[0])
+        known = [
+            r["peer_id"]
+            for r in conn.execute("SELECT DISTINCT peer_id FROM sessions WHERE session_label = ?", (label,)).fetchall()
+        ]
+        if len(known) == 1:
+            return str(known[0])
+        if coordinator in VALID_PEERS and (not known or coordinator in known):
+            return coordinator
+        return ""
 
     def _steward_label_locked(self, conn: sqlite3.Connection, peer: str) -> str:
         row = conn.execute("SELECT session_label FROM stewards WHERE peer_id = ?", (peer,)).fetchone()
